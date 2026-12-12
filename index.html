@@ -308,16 +308,24 @@ const CHARACTERS = [
   { id:'frodo',   name:'Фродо',  emoji:'💍', c1:'#b8f5d8', c2:'#059669', img:'img/frodo.png' }
 ];
 
-/* 5 песен для режима «Выступление на сцене».
-   Положи файлы в папку music/ рядом с index.html. */
+/* ---- МУЗЫКА (режим «Выступление на сцене») ----
+   5 файлов из папки music/ рядом с index.html */
 const MUSIC = {
   enabled: true,
   tracks: ['music/1.mp3','music/2.mp3','music/3.mp3','music/4.mp3','music/5.mp3'],
-  volume: 0.3          /* 0…1 */
+  volume: 0.1,       /* ← громкость музыки: 0…1. 0.1 = тихий фон */
+  fadeIn: 0.8,       /* сек: плавный подъём в начале */
+  fadeOut: 0.15      /* сек: быстрое затухание, когда режим кончился */
 };
 
-/* Таблица рекордов между устройствами.
-   Включи, когда впишешь адрес базы Firebase (инструкция в ответе). */
+/* ---- ЗВУКОВЫЕ ЭФФЕКТЫ ----
+   Общий множитель громкости. Пропорции между прыжком, поцелуйчиком
+   и фанфарами не меняются, крутится только эта цифра.
+   Тихо → 2.5, громко → 4.5 */
+const SFX_VOLUME = 3.5;
+
+/* ---- Таблица рекордов между устройствами ----
+   Включи, когда впишешь адрес базы Firebase. */
 const LEADERBOARD = {
   enabled: false,
   db: '',              /* 'https://xxx-default-rtdb.europe-west1.firebasedatabase.app' */
@@ -345,11 +353,11 @@ const WISHES = [
    ============================================================ */
 const GRAVITY = 2300, JUMP_V = -820;
 const SPEED_MIN = 235, SPEED_MAX_ADD = 205, SPEED_K = 0.0092;
-const SCORE_DIV = 10;              /* было 8 — теперь очки копятся медленнее */
+const SCORE_DIV = 10;
 const STAND_W = 44, STAND_H = 58, DUCK_W = 58, DUCK_H = 32;
 const AIR_CLEAR = 40;
 const KISS_BONUS = 100;
-const PLAT_Y_OFF = 124;            /* высота плашки над землёй */
+const PLAT_Y_OFF = 124;
 
 const GROUND_DEFS = {
   mic:    { w:36, h:78 }, note:{ w:44, h:60 }, guitar:{ w:52, h:76 },
@@ -380,6 +388,7 @@ const pick=a=>a[(Math.random()*a.length)|0];
 const mix=(a,b,t)=>[Math.round(a[0]+(b[0]-a[0])*t),Math.round(a[1]+(b[1]-a[1])*t),Math.round(a[2]+(b[2]-a[2])*t)];
 const rgb=c=>'rgb('+c[0]+','+c[1]+','+c[2]+')';
 const wrap=(v,m)=>((v%m)+m)%m;
+const nowMs=()=>((window.performance&&performance.now)?performance.now():Date.now());
 function rr(c,x,y,w,h,r){
   r=Math.min(r,w/2,h/2);
   c.beginPath();
@@ -513,20 +522,46 @@ const state={
 let W=0,H=0,DPR=1,groundY=0,raf=null,last=0;
 
 /* ============================================================
-   ЗВУК
+   ЗВУКОВЫЕ ЭФФЕКТЫ
    ============================================================ */
-let actx=null, muted=false;
+let actx=null, sfxBus=null, muted=false, audioUnlocked=false;
+
 function ensureAudio(){
   if(!actx){
     const AC=window.AudioContext||window.webkitAudioContext;
-    if(AC) actx=new AC();
+    if(!AC) return false;
+    try{
+      actx=new AC();
+      sfxBus=actx.createGain();
+      sfxBus.gain.value=SFX_VOLUME;
+      sfxBus.connect(actx.destination);
+    }catch(e){ actx=null; return false; }
   }
-  if(actx && actx.state==='suspended') actx.resume();
+  if(actx.state==='suspended'){ try{ actx.resume(); }catch(e){} }
+  return true;
 }
+
+/* Мобильные браузеры не дают звучать WebAudio, пока не было
+   настоящего касания. Дёргаем при первом же действии. */
+function unlockAudio(){
+  if(audioUnlocked) return;
+  if(!ensureAudio()) return;
+  if(actx.state!=='running') return;
+  try{
+    const o=actx.createOscillator(), g=actx.createGain();
+    g.gain.value=0.0001;
+    o.connect(g); g.connect(sfxBus);
+    o.start(); o.stop(actx.currentTime+0.02);
+  }catch(e){}
+  audioUnlocked=true;
+}
+document.addEventListener('pointerdown',unlockAudio,{passive:true});
+document.addEventListener('touchstart',unlockAudio,{passive:true});
+document.addEventListener('keydown',unlockAudio);
+
 function playSound(name){
   if(muted) return;
-  ensureAudio();
-  if(!actx) return;
+  if(!ensureAudio()) return;
   const t0=actx.currentTime;
   function tone(f,t,d,type,v){
     const o=actx.createOscillator(), g=actx.createGain();
@@ -534,7 +569,7 @@ function playSound(name){
     g.gain.setValueAtTime(0.0001,t0+t);
     g.gain.linearRampToValueAtTime(v||0.05,t0+t+0.012);
     g.gain.exponentialRampToValueAtTime(0.0001,t0+t+d);
-    o.connect(g); g.connect(actx.destination);
+    o.connect(g); g.connect(sfxBus);
     o.start(t0+t); o.stop(t0+t+d+0.04);
   }
   if(name==='jump') tone(640,0,0.09,'triangle',0.035);
@@ -547,28 +582,47 @@ function playSound(name){
 /* ============================================================
    МУЗЫКА
    ============================================================ */
-const music={ el:null, last:-1, target:0, timer:null };
+const music={ el:null, last:-1, target:0, raf:null, fadeRaf:null, stopTO:null, t0:0, wasPlaying:false };
 
-function musicFade(){
-  if(!music.el){ music.timer=null; return; }
-  const cur=music.el.volume, step=0.014;
-  if(cur<music.target) music.el.volume=Math.min(music.target,cur+step);
-  else if(cur>music.target) music.el.volume=Math.max(music.target,cur-step);
-
-  if(music.target===0 && music.el.volume<=0.002){
-    music.el.pause();
-    try{ music.el.currentTime=0; }catch(e){}
-    music.timer=null;
-    return;
-  }
-  music.timer=requestAnimationFrame(musicFade);
+function musicCancel(){
+  if(music.raf){ cancelAnimationFrame(music.raf); music.raf=null; }
+  if(music.fadeRaf){ cancelAnimationFrame(music.fadeRaf); music.fadeRaf=null; }
+  if(music.stopTO){ clearTimeout(music.stopTO); music.stopTO=null; }
 }
+
+/* Полная остановка: пауза + сброс в начало */
+function musicHardStop(){
+  musicCancel();
+  music.target=0;
+  if(!music.el) return;
+  try{ music.el.pause(); music.el.currentTime=0; }catch(e){}
+  music.el.volume=0;
+}
+
+/* Плавный подъём до MUSIC.volume */
+function musicRamp(){
+  music.raf=null;
+  if(!music.el) return;
+  const dur=Math.max(0.05,MUSIC.fadeIn)*1000;
+  const k=clamp((nowMs()-music.t0)/dur,0,1);
+  try{ music.el.volume=MUSIC.volume*k; }catch(e){}
+  if(k<1) music.raf=requestAnimationFrame(musicRamp);
+}
+
 function musicStart(){
   if(!MUSIC.enabled || !MUSIC.tracks.length || muted) return;
-  if(!music.el){ music.el=new Audio(); music.el.preload='auto'; music.el.loop=true; }
+  if(!music.el){
+    music.el=new Audio();
+    music.el.preload='auto';
+    music.el.loop=true;
+    music.el.volume=0;
+  }
+  musicCancel();
+
   let i=Math.floor(Math.random()*MUSIC.tracks.length);
   if(MUSIC.tracks.length>1 && i===music.last) i=(i+1)%MUSIC.tracks.length;
   music.last=i;
+
   try{
     music.el.src=MUSIC.tracks[i];
     music.el.currentTime=0;
@@ -576,12 +630,53 @@ function musicStart(){
     const p=music.el.play();
     if(p && p.catch) p.catch(function(){});
   }catch(e){ return; }
+
   music.target=MUSIC.volume;
-  if(!music.timer) music.timer=requestAnimationFrame(musicFade);
+  music.t0=nowMs();
+  music.raf=requestAnimationFrame(musicRamp);
 }
+
+/* Выступление закончилось → музыка уходит за MUSIC.fadeOut секунд
+   и встаёт на паузу. Таймер-страховка на случай, если вкладка
+   свёрнута и requestAnimationFrame не тикает. */
 function musicStop(){
-  music.target=0;
-  if(music.el && !music.timer) music.timer=requestAnimationFrame(musicFade);
+  if(!music.el){ music.target=0; return; }
+  musicCancel();
+  const from=music.el.volume;
+  const ms=Math.max(0,MUSIC.fadeOut)*1000;
+  if(from<=0.001 || ms<=0){ musicHardStop(); return; }
+
+  const t0=nowMs();
+  (function fade(){
+    if(!music.el){ music.fadeRaf=null; return; }
+    const k=clamp((nowMs()-t0)/ms,0,1);
+    try{ music.el.volume=from*(1-k); }catch(e){}
+    if(k<1){ music.fadeRaf=requestAnimationFrame(fade); }
+    else { music.fadeRaf=null; musicHardStop(); }
+  })();
+  music.stopTO=setTimeout(musicHardStop,ms+120);
+}
+
+/* Пауза игры: музыка замирает на месте, но не сбрасывается */
+function musicPause(){
+  if(!music.el) return;
+  musicCancel();
+  if(!music.el.paused){
+    music.wasPlaying=true;
+    try{ music.el.pause(); }catch(e){}
+  }
+}
+function musicResume(){
+  if(!music.el || muted) return;
+  if(!music.wasPlaying) return;
+  music.wasPlaying=false;
+  if(!state.stage.active) return;
+  try{
+    const p=music.el.play();
+    if(p && p.catch) p.catch(function(){});
+  }catch(e){ return; }
+  music.target=MUSIC.volume;
+  try{ music.el.volume=MUSIC.volume; }catch(e){}
 }
 
 /* ============================================================
@@ -746,6 +841,7 @@ function startGame(){
   hudName.textContent=ch.name;
   const rec=imgState[ch.id];
   hudAvatar.innerHTML=(rec&&rec.ok)?'<img src="'+rec.src+'" alt="">':ch.emoji;
+  unlockAudio();
   ensureAudio();
   resize();
   reset();
@@ -773,7 +869,7 @@ function reset(){
   stageBanner.classList.remove('show');
   overOverlay.classList.remove('show');
   pauseOverlay.classList.remove('show');
-  musicStop();
+  musicHardStop();
 }
 
 /* ============================================================
@@ -888,7 +984,7 @@ function updateStage(dt){
     if(st.timer<=0){
       st.active=false;
       st.nextAt=state.score+780;
-      musicStop();
+      musicStop();          /* музыка обрывается вместе с режимом */
     }
   }else{
     st.mix=Math.max(0,st.mix-dt*1.5);
@@ -1007,7 +1103,6 @@ function spawnObstacle(){
   const d=defs[type];
   const x=W+50;
 
-  /* не ставим наземное препятствие в зоне приземления после плашки */
   if(!isAir){
     for(let i=0;i<state.platforms.length;i++){
       const pl=state.platforms[i];
@@ -1482,7 +1577,7 @@ function drawStageFX(m){
 function gameOver(){
   state.phase='over';
   playSound('dead');
-  musicStop();
+  musicHardStop();
   for(let i=0;i<16;i++){
     addPart(P.x,P.y-28,rand(-160,160),rand(-260,-40),rand(.5,1.1),rand(2,4.5),'167,139,250','dot');
   }
@@ -1548,10 +1643,12 @@ function togglePause(){
   if(state.phase==='play'){
     state.phase='paused';
     pauseOverlay.classList.add('show');
+    musicPause();
   }else if(state.phase==='paused'){
     state.phase='play';
     last=0;
     pauseOverlay.classList.remove('show');
+    musicResume();
   }
 }
 
@@ -1567,15 +1664,18 @@ $('#menuBtn').addEventListener('click',function(){
   gameScreen.classList.remove('on');
   selectScreen.style.display='';
   state.phase='menu';
-  musicStop();
+  musicHardStop();
   renderChars();
 });
 $('#pauseBtn').addEventListener('click',function(){ togglePause(); });
 $('#soundBtn').addEventListener('click',function(){
   muted=!muted;
   this.textContent=muted?'🔇':'🔊';
-  if(muted) musicStop();
-  else if(state.stage.active) musicStart();
+  if(muted){
+    musicHardStop();
+  }else if(state.stage.active && state.phase==='play'){
+    musicStart();
+  }
 });
 
 $('#lbBtn').addEventListener('click',function(){ openLeaderboard(); });
