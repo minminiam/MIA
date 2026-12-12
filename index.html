@@ -319,10 +319,11 @@ const MUSIC = {
 };
 
 /* ---- ЗВУКОВЫЕ ЭФФЕКТЫ ----
-   Общий множитель громкости. Пропорции между прыжком, поцелуйчиком
-   и фанфарами не меняются, крутится только эта цифра.
-   Тихо → 2.5, громко → 4.5 */
-const SFX_VOLUME = 3.5;
+   Прыжок, поцелуйчик, фанфары. Каждый эффект — крошечный WAV,
+   который браузер собирает сам при загрузке страницы и играет
+   как обычный звук, тем же способом, что и музыка.
+   Громкость эффектов: 0.6 тише, 1.3 громче. */
+const SFX_GAIN = 1;
 
 /* ---- Таблица рекордов между устройствами ----
    Включи, когда впишешь адрес базы Firebase. */
@@ -388,7 +389,6 @@ const pick=a=>a[(Math.random()*a.length)|0];
 const mix=(a,b,t)=>[Math.round(a[0]+(b[0]-a[0])*t),Math.round(a[1]+(b[1]-a[1])*t),Math.round(a[2]+(b[2]-a[2])*t)];
 const rgb=c=>'rgb('+c[0]+','+c[1]+','+c[2]+')';
 const wrap=(v,m)=>((v%m)+m)%m;
-const nowMs=()=>((window.performance&&performance.now)?performance.now():Date.now());
 function rr(c,x,y,w,h,r){
   r=Math.min(r,w/2,h/2);
   c.beginPath();
@@ -523,66 +523,186 @@ let W=0,H=0,DPR=1,groundY=0,raf=null,last=0;
 
 /* ============================================================
    ЗВУКОВЫЕ ЭФФЕКТЫ
+   Синтезируем маленькие WAV при загрузке и играем через <audio>.
    ============================================================ */
-let actx=null, sfxBus=null, muted=false, audioUnlocked=false;
+let muted=false, sfxReady=false;
+const SFX={};
+const SFX_UNLOCK_MS=110;
 
-function ensureAudio(){
-  if(!actx){
-    const AC=window.AudioContext||window.webkitAudioContext;
-    if(!AC) return false;
+const SFX_DEFS={
+  jump:{ vol:0.45, dur:0.20, notes:[
+    { t:0, d:0.13, f:520, f2:780, type:'triangle', v:0.9, k:2.2 }
+  ]},
+  kiss:{ vol:0.50, dur:0.30, notes:[
+    { t:0,    d:0.09, f:880,  type:'sine', v:0.85, k:2.0 },
+    { t:0.06, d:0.17, f:1320, f2:1580, type:'sine', v:0.65, k:2.4 }
+  ]},
+  cheer:{ vol:0.60, dur:0.85, notes:[
+    { t:0,     d:0.34, f:523,  type:'sine', v:0.7,  k:1.6 },
+    { t:0.085, d:0.34, f:659,  type:'sine', v:0.65, k:1.6 },
+    { t:0.17,  d:0.34, f:784,  type:'sine', v:0.6,  k:1.6 },
+    { t:0.255, d:0.46, f:1046, type:'sine', v:0.55, k:1.5 },
+    { t:0.255, d:0.46, f:1568, type:'sine', v:0.22, k:2.0 }
+  ]},
+  stage:{ vol:0.55, dur:0.65, notes:[
+    { t:0,    d:0.26, f:392, type:'triangle', v:0.75, k:1.8 },
+    { t:0.07, d:0.28, f:523, type:'triangle', v:0.65, k:1.8 },
+    { t:0.14, d:0.36, f:659, type:'triangle', v:0.6,  k:1.8 }
+  ]},
+  dead:{ vol:0.55, dur:0.55, notes:[
+    { t:0,    d:0.18, f:320, f2:240, type:'saw', v:0.55, k:1.4 },
+    { t:0.09, d:0.36, f:190, f2:110, type:'saw', v:0.50, k:1.3 }
+  ]}
+};
+
+function renderSound(def){
+  const sr=22050;
+  const n=Math.max(1,Math.floor(sr*def.dur));
+  const buf=new Float32Array(n);
+
+  for(let k=0;k<def.notes.length;k++){
+    const nt=def.notes[k];
+    const start=Math.floor((nt.t||0)*sr);
+    const len=Math.max(1,Math.floor((nt.d||0.2)*sr));
+    const f1=nt.f, f2=(nt.f2==null?nt.f:nt.f2);
+    const vol=(nt.v==null?0.6:nt.v);
+    const shape=nt.type||'sine';
+    const atkLen=Math.max(1,Math.floor((nt.a==null?0.008:nt.a)*sr));
+    const kk=(nt.k==null?1.8:nt.k);
+    let phase=0;
+
+    for(let i=0;i<len;i++){
+      const idx=start+i;
+      if(idx>=n) break;
+      const p=i/len;
+      const f=f1+(f2-f1)*p;
+      phase+=2*Math.PI*f/sr;
+      if(phase>1e7) phase%=(2*Math.PI);
+
+      let s;
+      if(shape==='triangle') s=(2/Math.PI)*Math.asin(Math.sin(phase));
+      else if(shape==='square') s=(Math.sin(phase)>=0?1:-1);
+      else if(shape==='saw'){ const ph=((phase/(2*Math.PI))%1+1)%1; s=2*ph-1; }
+      else s=Math.sin(phase);
+
+      const atk=i<atkLen?(i/atkLen):1;
+      const rel=Math.pow(1-p,kk);
+      buf[idx]+=s*atk*rel*vol;
+    }
+  }
+
+  let peak=0;
+  for(let i=0;i<n;i++){ const a=buf[i]<0?-buf[i]:buf[i]; if(a>peak) peak=a; }
+  const norm=peak>0.0001?(0.86/peak):1;
+
+  const pcm=new Int16Array(n);
+  const fadeLen=Math.max(1,Math.floor(0.008*sr));
+  for(let i=0;i<n;i++){
+    const tail=Math.min(1,(n-i)/fadeLen);
+    let v=buf[i]*norm*tail;
+    if(v>1) v=1; if(v<-1) v=-1;
+    pcm[i]=Math.round(v*32767);
+  }
+  return { sr:sr, pcm:pcm };
+}
+
+function pcmToWavUrl(sr,pcm){
+  const n=pcm.length;
+  const ab=new ArrayBuffer(44+n*2);
+  const v=new DataView(ab);
+  function wstr(off,s){ for(let i=0;i<s.length;i++) v.setUint8(off+i,s.charCodeAt(i)); }
+  wstr(0,'RIFF'); v.setUint32(4,36+n*2,true); wstr(8,'WAVE');
+  wstr(12,'fmt '); v.setUint32(16,16,true);
+  v.setUint16(20,1,true); v.setUint16(22,1,true);
+  v.setUint32(24,sr,true); v.setUint32(28,sr*2,true);
+  v.setUint16(32,2,true); v.setUint16(34,16,true);
+  wstr(36,'data'); v.setUint32(40,n*2,true);
+  for(let i=0;i<n;i++) v.setInt16(44+i*2,pcm[i],true);
+  const blob=new Blob([ab],{type:'audio/wav'});
+  return URL.createObjectURL(blob);
+}
+
+function buildSfx(){
+  Object.keys(SFX_DEFS).forEach(function(name){
+    const def=SFX_DEFS[name];
+    let url=null;
     try{
-      actx=new AC();
-      sfxBus=actx.createGain();
-      sfxBus.gain.value=SFX_VOLUME;
-      sfxBus.connect(actx.destination);
-    }catch(e){ actx=null; return false; }
-  }
-  if(actx.state==='suspended'){ try{ actx.resume(); }catch(e){} }
-  return true;
+      const r=renderSound(def);
+      url=pcmToWavUrl(r.sr,r.pcm);
+    }catch(e){ url=null; }
+
+    const pool=[];
+    if(url){
+      const count=(name==='jump')?3:2;
+      for(let i=0;i<count;i++){
+        try{
+          const el=new Audio(url);
+          el.preload='auto';
+          el.volume=0;
+          pool.push(el);
+        }catch(e){}
+      }
+    }
+    SFX[name]={ url:url, vol:def.vol, pool:pool, idx:0 };
+  });
 }
 
-/* Мобильные браузеры не дают звучать WebAudio, пока не было
-   настоящего касания. Дёргаем при первом же действии. */
-function unlockAudio(){
-  if(audioUnlocked) return;
-  if(!ensureAudio()) return;
-  if(actx.state!=='running') return;
-  try{
-    const o=actx.createOscillator(), g=actx.createGain();
-    g.gain.value=0.0001;
-    o.connect(g); g.connect(sfxBus);
-    o.start(); o.stop(actx.currentTime+0.02);
-  }catch(e){}
-  audioUnlocked=true;
+/* Первое касание: прогоняем каждый элемент вхолостую.
+   Без этого браузер не даёт играть звук «по команде из игры». */
+function unlockSfx(){
+  if(sfxReady) return;
+  sfxReady=true;
+  Object.keys(SFX).forEach(function(name){
+    const pool=SFX[name].pool;
+    for(let i=0;i<pool.length;i++){
+      const el=pool[i];
+      try{
+        el.muted=false;
+        el.volume=0;
+        const p=el.play();
+        const back=function(){
+          setTimeout(function(){
+            try{ el.pause(); el.currentTime=0; el.volume=0; }catch(e){}
+          },SFX_UNLOCK_MS);
+        };
+        if(p && p.then) p.then(back).catch(function(){ try{ el.volume=0; }catch(e){} });
+        else back();
+      }catch(e){}
+    }
+  });
 }
-document.addEventListener('pointerdown',unlockAudio,{passive:true});
-document.addEventListener('touchstart',unlockAudio,{passive:true});
-document.addEventListener('keydown',unlockAudio);
 
-function playSound(name){
+function playSfx(name){
   if(muted) return;
-  if(!ensureAudio()) return;
-  const t0=actx.currentTime;
-  function tone(f,t,d,type,v){
-    const o=actx.createOscillator(), g=actx.createGain();
-    o.type=type||'sine'; o.frequency.value=f;
-    g.gain.setValueAtTime(0.0001,t0+t);
-    g.gain.linearRampToValueAtTime(v||0.05,t0+t+0.012);
-    g.gain.exponentialRampToValueAtTime(0.0001,t0+t+d);
-    o.connect(g); g.connect(sfxBus);
-    o.start(t0+t); o.stop(t0+t+d+0.04);
+  const def=SFX[name];
+  if(!def || !def.pool || !def.pool.length) return;
+
+  let el=null;
+  for(let i=0;i<def.pool.length;i++){
+    const c=def.pool[i];
+    if(c.paused || c.ended){ el=c; break; }
   }
-  if(name==='jump') tone(640,0,0.09,'triangle',0.035);
-  else if(name==='dead'){ tone(320,0,0.15,'sawtooth',0.05); tone(170,0.09,0.24,'sawtooth',0.05); }
-  else if(name==='cheer'){ [523,659,784,1046].forEach(function(f,i){ tone(f,i*0.085,0.32,'sine',0.05); }); }
-  else if(name==='stage'){ [392,523,659].forEach(function(f,i){ tone(f,i*0.07,0.26,'triangle',0.04); }); }
-  else if(name==='kiss'){ tone(880,0,0.09,'sine',0.05); tone(1320,0.06,0.12,'sine',0.04); }
+  if(!el){ el=def.pool[def.idx%def.pool.length]; def.idx++; }
+
+  try{
+    el.pause();
+    el.currentTime=0;
+    el.volume=clamp(def.vol*SFX_GAIN,0,1);
+    const p=el.play();
+    if(p && p.catch) p.catch(function(){});
+  }catch(e){}
 }
+
+document.addEventListener('pointerdown',unlockSfx,{passive:true});
+document.addEventListener('touchstart',unlockSfx,{passive:true});
+document.addEventListener('keydown',unlockSfx);
 
 /* ============================================================
    МУЗЫКА
    ============================================================ */
 const music={ el:null, last:-1, target:0, raf:null, fadeRaf:null, stopTO:null, t0:0, wasPlaying:false };
+
+function nowMs(){ return (window.performance&&performance.now)?performance.now():Date.now(); }
 
 function musicCancel(){
   if(music.raf){ cancelAnimationFrame(music.raf); music.raf=null; }
@@ -590,16 +710,14 @@ function musicCancel(){
   if(music.stopTO){ clearTimeout(music.stopTO); music.stopTO=null; }
 }
 
-/* Полная остановка: пауза + сброс в начало */
 function musicHardStop(){
   musicCancel();
   music.target=0;
   if(!music.el) return;
   try{ music.el.pause(); music.el.currentTime=0; }catch(e){}
-  music.el.volume=0;
+  try{ music.el.volume=0; }catch(e){}
 }
 
-/* Плавный подъём до MUSIC.volume */
 function musicRamp(){
   music.raf=null;
   if(!music.el) return;
@@ -609,14 +727,38 @@ function musicRamp(){
   if(k<1) music.raf=requestAnimationFrame(musicRamp);
 }
 
-function musicStart(){
-  if(!MUSIC.enabled || !MUSIC.tracks.length || muted) return;
+function musicEl(){
   if(!music.el){
     music.el=new Audio();
     music.el.preload='auto';
     music.el.loop=true;
     music.el.volume=0;
   }
+  return music.el;
+}
+
+/* Прогрев на нажатии «Играть»: элемент получает право играть */
+function musicPrime(){
+  if(!MUSIC.enabled || muted || !MUSIC.tracks.length) return;
+  const el=musicEl();
+  if(el.src) return;
+  try{
+    el.src=MUSIC.tracks[0];
+    el.volume=0;
+    const p=el.play();
+    const back=function(){
+      setTimeout(function(){
+        try{ el.pause(); el.currentTime=0; el.volume=0; }catch(e){}
+      },SFX_UNLOCK_MS);
+    };
+    if(p && p.then) p.then(back).catch(function(){});
+    else back();
+  }catch(e){}
+}
+
+function musicStart(){
+  if(!MUSIC.enabled || !MUSIC.tracks.length || muted) return;
+  const el=musicEl();
   musicCancel();
 
   let i=Math.floor(Math.random()*MUSIC.tracks.length);
@@ -624,10 +766,10 @@ function musicStart(){
   music.last=i;
 
   try{
-    music.el.src=MUSIC.tracks[i];
-    music.el.currentTime=0;
-    music.el.volume=0;
-    const p=music.el.play();
+    el.src=MUSIC.tracks[i];
+    el.currentTime=0;
+    el.volume=0;
+    const p=el.play();
     if(p && p.catch) p.catch(function(){});
   }catch(e){ return; }
 
@@ -636,9 +778,8 @@ function musicStart(){
   music.raf=requestAnimationFrame(musicRamp);
 }
 
-/* Выступление закончилось → музыка уходит за MUSIC.fadeOut секунд
-   и встаёт на паузу. Таймер-страховка на случай, если вкладка
-   свёрнута и requestAnimationFrame не тикает. */
+/* Режим кончился → гаснет за MUSIC.fadeOut и встаёт на паузу.
+   Таймер страхует, если вкладка свёрнута и кадры не тикают. */
 function musicStop(){
   if(!music.el){ music.target=0; return; }
   musicCancel();
@@ -657,7 +798,6 @@ function musicStop(){
   music.stopTO=setTimeout(musicHardStop,ms+120);
 }
 
-/* Пауза игры: музыка замирает на месте, но не сбрасывается */
 function musicPause(){
   if(!music.el) return;
   musicCancel();
@@ -802,7 +942,7 @@ function selectChar(id){
   renderChars();
   playBtn.disabled=false;
   playBtn.blur();
-  playSound('jump');
+  playSfx('jump');
 }
 
 /* ============================================================
@@ -841,10 +981,10 @@ function startGame(){
   hudName.textContent=ch.name;
   const rec=imgState[ch.id];
   hudAvatar.innerHTML=(rec&&rec.ok)?'<img src="'+rec.src+'" alt="">':ch.emoji;
-  unlockAudio();
-  ensureAudio();
+  unlockSfx();
   resize();
   reset();
+  musicPrime();
   state.phase='play';
   playBtn.blur();
   last=0;
@@ -955,7 +1095,7 @@ function collectKisses(){
       k.taken=true;
       state.bonus+=KISS_BONUS;
       addFloat(k.x,k.y-6,'+'+KISS_BONUS,'#ec4899');
-      playSound('kiss');
+      playSfx('kiss');
       for(let j=0;j<9;j++){
         addPart(k.x,k.y,rand(-90,90),rand(-190,-40),rand(.5,1),rand(1.6,3.2),'236,72,153','dot');
       }
@@ -969,7 +1109,7 @@ function updateStage(dt){
   if(!st.active && !state.celeb.active && state.score>=st.nextAt){
     st.active=true; st.timer=9;
     showStageBanner();
-    playSound('stage');
+    playSfx('stage');
     musicStart();
     for(let i=0;i<26;i++){
       addPart(rand(0,W),groundY+rand(-10,10),rand(-30,30),rand(-140,-50),rand(.7,1.6),rand(1.5,3.5),'255,214,140','star');
@@ -1018,7 +1158,7 @@ function updateCeleb(dt){
     celebWishEl.textContent=c.active.wish;
     celebEl.classList.remove('out');
     celebEl.classList.add('show');
-    playSound('cheer');
+    playSfx('cheer');
   }
 }
 
@@ -1030,7 +1170,7 @@ function playerBox(){
 }
 function doJump(){
   P.vy=JUMP_V; P.onGround=false; P.platform=null; P.jumpBuffer=0;
-  playSound('jump');
+  playSfx('jump');
 }
 function jump(){
   if(state.phase!=='play') return;
@@ -1576,7 +1716,7 @@ function drawStageFX(m){
    ============================================================ */
 function gameOver(){
   state.phase='over';
-  playSound('dead');
+  playSfx('dead');
   musicHardStop();
   for(let i=0;i<16;i++){
     addPart(P.x,P.y-28,rand(-160,160),rand(-260,-40),rand(.5,1.1),rand(2,4.5),'167,139,250','dot');
@@ -1708,6 +1848,7 @@ function showStageBanner(){
    СТАРТ
    ============================================================ */
 CHARACTERS.forEach(function(c){ loadImg(c.id); });
+buildSfx();
 bestEl.textContent=best;
 renderChars();
 playBtn.disabled=false;
