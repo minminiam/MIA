@@ -854,7 +854,7 @@ function reset(){
   state.distance=0; state.score=0; state.bonus=0; state.speed=SPEED_MIN;
   state.obstacles.length=0; state.platforms.length=0; state.kisses.length=0;
   state.parts.length=0; state.floats.length=0; state.lastTypes.length=0;
-  state.nextSpawn=900; state.nextPlatform=1400; state.nextMilestone=1000;
+  state.nextSpawn=900; state.nextPlatform=1400; state.nextMilestone=2000;
   state.stage={ active:false, mix:0, timer:0, nextAt:420 };
   state.celeb={ queue:[], active:null, t:0, dur:7.5, gap:0.9, out:false };
   state.wishBag=[];
@@ -895,7 +895,7 @@ function update(dt){
   if(total!==state.score){ state.score=total; scoreEl.textContent=total; }
 
   while(state.score>=state.nextMilestone){
-    state.nextMilestone+=1000;
+    state.nextMilestone+=2000;
     state.celeb.queue.push({ wish:nextWish() });
   }
 
