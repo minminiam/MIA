@@ -206,7 +206,7 @@
   <div class="sel-head">
     <div class="badge">be.you · подарок</div>
     <h1>С днём рождения, Мия! 🌸</h1>
-    <p class="sub">Выбери героя и беги сквозь ноты, микрофоны и гитары. Каждая 2500 очков — поздравление 💜</p>
+    <p class="sub">Выбери героя и беги сквозь ноты, микрофоны и гитары. Каждая 1000 очков — поздравление 💜</p>
   </div>
 
   <div id="charGrid" class="char-grid"></div>
@@ -512,7 +512,7 @@ const state={
   char:null,
   distance:0, score:0, bonus:0, speed:SPEED_MIN,
   obstacles:[], platforms:[], kisses:[], parts:[], floats:[], lastTypes:[],
-  nextSpawn:900, nextPlatform:1400, nextMilestone:2500,
+  nextSpawn:900, nextPlatform:1400, nextMilestone:1000,
   stage:{ active:false, mix:0, timer:0, nextAt:420 },
   celeb:{ queue:[], active:null, t:0, dur:7.5, gap:0.9, out:false },
   wishBag:[],
@@ -854,7 +854,7 @@ function reset(){
   state.distance=0; state.score=0; state.bonus=0; state.speed=SPEED_MIN;
   state.obstacles.length=0; state.platforms.length=0; state.kisses.length=0;
   state.parts.length=0; state.floats.length=0; state.lastTypes.length=0;
-  state.nextSpawn=900; state.nextPlatform=1400; state.nextMilestone=2500;
+  state.nextSpawn=900; state.nextPlatform=1400; state.nextMilestone=1000;
   state.stage={ active:false, mix:0, timer:0, nextAt:420 };
   state.celeb={ queue:[], active:null, t:0, dur:7.5, gap:0.9, out:false };
   state.wishBag=[];
@@ -895,7 +895,7 @@ function update(dt){
   if(total!==state.score){ state.score=total; scoreEl.textContent=total; }
 
   while(state.score>=state.nextMilestone){
-    state.nextMilestone+=2500;
+    state.nextMilestone+=1000;
     state.celeb.queue.push({ wish:nextWish() });
   }
 
